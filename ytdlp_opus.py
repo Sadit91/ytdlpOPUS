@@ -222,7 +222,7 @@ class UniversalAudioDownloader:
     def create_safe_filename(self, title: str, artist: str = "") -> str:
         """Create a safe filename using title and artist"""
         if not title or title == 'Unknown':
-            return "unknown_track.mp3"
+            return "unknown_track"
         
         # Combine artist and title if both exist
         if artist and artist != 'Unknown Artist' and artist != 'Unknown':
@@ -251,9 +251,8 @@ class UniversalAudioDownloader:
         if len(filename) > 150:
             filename = filename[:150] + "..."
         
-        # Add extension
-        filename = f"{filename}.mp3"
-        
+        # No extension appended — yt-dlp adds the native audio extension
+        # (.opus/.webm/.m4a) after download, preserving the original codec
         return filename
 
     def create_safe_folder_name(self, name: str) -> str:
@@ -437,8 +436,60 @@ class UniversalAudioDownloader:
             # Generic: Best audio in any format
             return "bestaudio"
 
+    def embed_thumbnail(self, opus_path: str, thumb_url: str) -> bool:
+        """Embed album art (front cover) into an .opus file via mutagen.
+        Non-JPEG thumbnails (e.g. WebP) are converted to JPEG for broad
+        player compatibility."""
+        try:
+            import tempfile
+            import urllib.request
+            from io import BytesIO
+            from mutagen.oggopus import OggOpus
+            from mutagen.flac import Picture
+            from PIL import Image
+        except ImportError:
+            print("[!] Album art embedding unavailable (install mutagen + Pillow)")
+            return False
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tmp:
+                tmp_path = tmp.name
+            urllib.request.urlretrieve(thumb_url, tmp_path)
+
+            img = Image.open(tmp_path)
+            width, height = img.size
+            buf = BytesIO()
+            img.convert("RGB").save(buf, format="JPEG", quality=90)
+            data = buf.getvalue()
+
+            pic = Picture()
+            pic.type = 3  # Front cover
+            pic.mime = "image/jpeg"
+            pic.data = data
+            pic.width = width
+            pic.height = height
+            pic.depth = 24
+
+            import base64
+            audio = OggOpus(opus_path)
+            # Players read Opus album art as a base64-encoded METADATA_BLOCK_PICTURE
+            # Vorbis comment (same layout as FLAC; this is also what opusenc/
+            # libopusenc writes). A raw or lowercase tag is ignored by players.
+            audio["METADATA_BLOCK_PICTURE"] = [base64.b64encode(pic.write()).decode("ascii")]
+            audio.save()
+            print(f"[+] Album art embedded: {os.path.basename(opus_path)}")
+            return True
+        except Exception as e:
+            print(f"[!] Album art embedding failed: {e}")
+            return False
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+
     def download_track(self, url: str, output_dir: Path) -> Tuple[bool, str]:
-        """Download a single track using python -m yt_dlp (NO ALBUM ART)"""
+        """Download a single track using python -m yt_dlp (album art embedded
+        from the track thumbnail after download)"""
         title = "Unknown Title"
         artist = "Unknown Artist"
         
@@ -485,9 +536,8 @@ class UniversalAudioDownloader:
             cmd = [
                 self.python_exe, "-m", "yt_dlp",
                 "-f", format_spec,
-                "-x",
-                "--audio-format", "mp3",
-                "--audio-quality", "0",  # Best quality
+                # NOTE: no -x / --audio-format here — that would re-encode the
+                # original Opus stream to MP3. Keep the native audio as-is.
                 "--no-playlist",
                 "--embed-metadata",
                 "--no-embed-thumbnail",  # NO ALBUM ART
@@ -495,7 +545,13 @@ class UniversalAudioDownloader:
                 "--no-embed-info-json",
                 "--add-metadata",
                 "--prefer-ffmpeg",
-                "-o", str(output_file.with_suffix('')),  # Remove extension, yt-dlp will add proper one
+                # Output template must end in %(ext)s so yt-dlp writes the
+                # proper container extension (escape literal '%' in titles)
+                "-o", str(output_file).replace('%', '%%') + ".%(ext)s",
+                "--js-runtimes", "node",  # Node.js for YouTube extraction (newer yt-dlp requires it)
+                # EJS challenge-solver component — without it YouTube often
+                # returns HTTP 403 on the audio stream
+                "--remote-components", "ejs:github",
                 url
             ]
             
@@ -504,7 +560,7 @@ class UniversalAudioDownloader:
                 cmd.extend(["--ffmpeg-location", self.ffmpeg_path])
             
             print(f"[*] Output file: {filename}")
-            print("[*] Album art: Disabled")
+            print("[*] Album art: will embed track thumbnail if available")
             
             # Run download
             proc = subprocess.Popen(
@@ -538,15 +594,28 @@ class UniversalAudioDownloader:
                     break
             
             if proc.returncode == 0 and downloaded_file and downloaded_file.exists():
-                # If not already mp3, rename to mp3
-                if downloaded_file.suffix.lower() != '.mp3':
-                    mp3_file = output_file.with_suffix('.mp3')
-                    shutil.move(str(downloaded_file), str(mp3_file))
-                    file_size = mp3_file.stat().st_size / (1024 * 1024)
-                else:
-                    file_size = downloaded_file.stat().st_size / (1024 * 1024)
+                final_file = downloaded_file
+                # yt-dlp delivers Opus audio in a WebM container (.webm).
+                # Remux losslessly (stream copy, no re-encode) to a proper
+                # .opus file so embedder.py and music players recognize it.
+                if downloaded_file.suffix.lower() == '.webm' and self.ffmpeg_path:
+                    opus_file = output_dir / f"{downloaded_file.stem}.opus"
+                    remux = subprocess.run(
+                        [self.ffmpeg_path, "-y", "-i", str(downloaded_file),
+                         "-c", "copy", "-vn", str(opus_file)],
+                        capture_output=True, text=True
+                    )
+                    if remux.returncode == 0 and opus_file.exists():
+                        downloaded_file.unlink()
+                        final_file = opus_file
+                # Embed album art from the track thumbnail (YouTube Music
+                # thumbnails are cover art) as front cover in the .opus file
+                thumb_url = info.get('thumbnail') or (info.get('thumbnails') or [None])[-1]
+                if thumb_url and final_file.suffix.lower() == '.opus':
+                    self.embed_thumbnail(str(final_file), thumb_url)
+                file_size = final_file.stat().st_size / (1024 * 1024)
                 
-                print(f"\n[+] Download complete: {filename} ({file_size:.1f} MB)")
+                print(f"\n[+] Download complete: {final_file.name} ({file_size:.1f} MB)")
                 return True, "Download successful"
             else:
                 error_msg = f"Download failed with code {proc.returncode}"

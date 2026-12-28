@@ -65,8 +65,9 @@ def embed_cover(opus_path, cover_path):
         pic.height = height
         pic.depth = 24
         
-        # Embed the picture
-        audio["metadata_block_picture"] = [pic.write().decode("latin1")]
+        # Embed the picture (players expect base64-encoded METADATA_BLOCK_PICTURE)
+        import base64
+        audio["METADATA_BLOCK_PICTURE"] = [base64.b64encode(pic.write()).decode("ascii")]
         audio.save()
         
         print(f"[✓] Embedded cover → {os.path.basename(opus_path)}")
