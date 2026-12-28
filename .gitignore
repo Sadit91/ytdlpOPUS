@@ -9,5 +9,14 @@ __pycache__/
 
 # third-party binaries (auto-provisioned or installed separately)
 venv/
-ffmpeg.exe
-yt-dlp.exe
+*.exe
+
+# legacy Python tooling (kept locally, no longer part of the repo)
+ytdlp_opus.py
+embedder.py
+embedder.bat
+setup.bat
+setup.sh
+delete.bat
+delete.py
+ytdlp_opus.bat

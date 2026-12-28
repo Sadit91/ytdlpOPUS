@@ -1,2 +1,0 @@
-REM
-python embedder.py 
