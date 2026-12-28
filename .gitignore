@@ -1,0 +1,13 @@
+# build output
+target/
+
+# runtime artifacts
+Audio Downloads/
+failed_downloads.txt
+__pycache__/
+*.pyc
+
+# third-party binaries (auto-provisioned or installed separately)
+venv/
+ffmpeg.exe
+yt-dlp.exe
